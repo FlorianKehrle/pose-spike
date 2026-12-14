@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pose landmarker browser benchmark</title>
+<title>STAR phone pose spike</title>
 <style>
   body { font-family: system-ui, sans-serif; margin: 12px; background: #111; color: #eee; }
   h1 { font-size: 18px; margin: 0 0 8px; }
@@ -22,7 +22,7 @@
 </style>
 </head>
 <body>
-<h1>Pose landmarker browser benchmark</h1>
+<h1>STAR phone pose spike</h1>
 <div class="row">
   <select id="model"><option value="lite">lite</option><option value="full" selected>full</option><option value="heavy">heavy</option></select>
   <select id="delegate"><option>GPU</option><option>CPU</option></select>
@@ -38,23 +38,18 @@
 <div id="stage"><video id="video" playsinline muted></video><canvas id="overlay"></canvas></div>
 <div id="live"></div>
 <table id="results"><thead><tr>
-  <th>model / delegate / size</th><th>fps</th><th>infer ms (median)</th><th>p95</th><th>pose %</th>
+  <th>model / delegate / size</th><th>fps</th><th>infer ms (median)</th><th>p95</th><th>pose %</th><th>saved</th>
 </tr></thead><tbody></tbody></table>
-<div class="row" style="margin-top:8px">
-  <button id="copy" disabled>Copy results</button>
-  <button id="download" disabled>Download last run (with landmarks)</button>
-</div>
 
 <script type="module">
 // Measures how fast MediaPipe Pose Landmarker runs in THIS browser, with the
-// official .task models. "Measure 20 s" records per-frame timings; nothing
-// is uploaded, the results stay on this page (copy or download them).
+// same .task models the Python analyzer uses (served from analyzer/models by
+// serve.py). "Measure 20 s" records per-frame timings plus the landmarks and
+// posts them to the laptop (tools/phone_spike/results/).
 const VERSION = "1.4.0";
 const CDN = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VERSION}`;
-const MODELS = "https://storage.googleapis.com/mediapipe-models/pose_landmarker";
 const MEASURE_SECONDS = 20;
-const summaries = [];
-let lastRun = null;
+// Same confidences as the analyzer defaults (STAR_MP_MIN_DETECTION / _TRACKING)
 const MIN_CONFIDENCE = 0.35;
 
 const $ = (id) => document.getElementById(id);
@@ -83,7 +78,7 @@ async function start() {
     const t0 = performance.now();
     const fileset = await mp.FilesetResolver.forVisionTasks(`${CDN}/wasm`);
     landmarker = await mp.PoseLandmarker.createFromOptions(fileset, {
-      baseOptions: { modelAssetPath: `${MODELS}/pose_landmarker_${$("model").value}/float16/latest/pose_landmarker_${$("model").value}.task`, delegate: $("delegate").value },
+      baseOptions: { modelAssetPath: `models/pose_landmarker_${$("model").value}.task`, delegate: $("delegate").value },
       runningMode: "VIDEO",
       numPoses: 1,
       minPoseDetectionConfidence: MIN_CONFIDENCE,
@@ -178,11 +173,13 @@ async function finishMeasurement() {
     pose_share: Math.round((frames.filter((f) => f.landmarks).length / frames.length) * 1000) / 10,
     user_agent: navigator.userAgent, library: VERSION, taken: new Date().toISOString(),
   };
-  summaries.push(summary);
-  lastRun = { summary, frames };
-  $("copy").disabled = false; $("download").disabled = false;
+  let saved = "no";
+  try {
+    const response = await fetch("result", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ summary, frames }) });
+    if (response.ok) saved = (await response.json()).file;
+  } catch { /* page opened without serve.py: the table still shows the numbers */ }
   const row = $("results").tBodies[0].insertRow();
-  for (const text of [`${summary.model} / ${summary.delegate} / ${summary.camera}`, summary.fps, summary.infer_ms_median, summary.infer_ms_p95, summary.pose_share]) {
+  for (const text of [`${summary.model} / ${summary.delegate} / ${summary.camera}`, summary.fps, summary.infer_ms_median, summary.infer_ms_p95, summary.pose_share, saved]) {
     row.insertCell().textContent = text;
   }
   say("Measurement done. Stop, change model or delegate, Start, measure again.");
@@ -204,19 +201,7 @@ function stop() {
 $("start").addEventListener("click", start);
 $("measure").addEventListener("click", startMeasurement);
 $("stop").addEventListener("click", () => { stop(); say(""); });
-$("copy").addEventListener("click", async () => {
-  const text = summaries.map((s) => JSON.stringify(s)).join("\n");
-  try { await navigator.clipboard.writeText(text); say("Results copied to the clipboard."); }
-  catch { prompt("Copy the results:", text); }
-});
-$("download").addEventListener("click", () => {
-  const link = document.createElement("a");
-  link.href = URL.createObjectURL(new Blob([JSON.stringify(lastRun)], { type: "application/json" }));
-  link.download = `pose-${lastRun.summary.model}-${lastRun.summary.delegate}.json`;
-  link.click();
-  URL.revokeObjectURL(link.href);
-});
-if (!navigator.mediaDevices?.getUserMedia) say("No camera access: the page must be opened over https.");
+if (!navigator.mediaDevices?.getUserMedia) say("No camera access: the page must be opened over https (see serve.py).");
 </script>
 </body>
 </html>
