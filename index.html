@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pose landmarker browser benchmark</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 12px; background: #111; color: #eee; }
+  h1 { font-size: 18px; margin: 0 0 8px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; align-items: center; }
+  select, button { font-size: 16px; padding: 8px 10px; border-radius: 6px; border: 1px solid #555; background: #222; color: #eee; }
+  button.primary { background: #1f6feb; border-color: #1f6feb; }
+  button:disabled { opacity: .45; }
+  #stage { position: relative; width: 100%; max-width: 720px; background: #000; }
+  #stage video, #stage canvas { width: 100%; display: block; }
+  #stage canvas { position: absolute; left: 0; top: 0; }
+  #live { font: 15px ui-monospace, monospace; margin: 8px 0; min-height: 2.6em; white-space: pre-wrap; }
+  #msg { color: #ffb86b; min-height: 1.3em; }
+  table { border-collapse: collapse; font-size: 13px; width: 100%; max-width: 720px; }
+  th, td { border: 1px solid #444; padding: 4px 6px; text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+</style>
+</head>
+<body>
+<h1>Pose landmarker browser benchmark</h1>
+<div class="row">
+  <select id="model"><option value="lite">lite</option><option value="full" selected>full</option><option value="heavy">heavy</option></select>
+  <select id="delegate"><option>GPU</option><option>CPU</option></select>
+  <select id="facing"><option value="environment">rear camera</option><option value="user">front camera</option></select>
+  <select id="size"><option value="640x480">640x480</option><option value="1280x720" selected>1280x720</option></select>
+</div>
+<div class="row">
+  <button id="start" class="primary">Start</button>
+  <button id="measure" disabled>Measure 20 s</button>
+  <button id="stop" disabled>Stop</button>
+</div>
+<div id="msg"></div>
+<div id="stage"><video id="video" playsinline muted></video><canvas id="overlay"></canvas></div>
+<div id="live"></div>
+<table id="results"><thead><tr>
+  <th>model / delegate / size</th><th>fps</th><th>infer ms (median)</th><th>p95</th><th>pose %</th>
+</tr></thead><tbody></tbody></table>
+<div class="row" style="margin-top:8px">
+  <button id="copy" disabled>Copy results</button>
+  <button id="download" disabled>Download last run (with landmarks)</button>
+</div>
+
+<script type="module">
+// Measures how fast MediaPipe Pose Landmarker runs in THIS browser, with the
+// official .task models. "Measure 20 s" records per-frame timings; nothing
+// is uploaded, the results stay on this page (copy or download them).
+const VERSION = "1.4.0";
+const CDN = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VERSION}`;
+const MODELS = "https://storage.googleapis.com/mediapipe-models/pose_landmarker";
+const MEASURE_SECONDS = 20;
+const summaries = [];
+let lastRun = null;
+const MIN_CONFIDENCE = 0.35;
+
+const $ = (id) => document.getElementById(id);
+const video = $("video"), canvas = $("overlay"), ctx = canvas.getContext("2d");
+let mp = null, landmarker = null, drawer = null, stream = null, running = false;
+let wakeLock = null, lastVideoTime = -1, recent = [], recording = null;
+
+function say(text) { $("msg").textContent = text || ""; }
+
+async function start() {
+  $("start").disabled = true;
+  try {
+    say("Loading library ...");
+    mp = mp || await import(`${CDN}/vision_bundle.mjs`);
+    const [w, h] = $("size").value.split("x").map(Number);
+    say("Opening camera ...");
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: $("facing").value, width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: 30 } },
+    });
+    video.srcObject = stream;
+    await video.play();
+    canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+
+    say(`Loading model ${$("model").value} (${$("delegate").value}) ...`);
+    const t0 = performance.now();
+    const fileset = await mp.FilesetResolver.forVisionTasks(`${CDN}/wasm`);
+    landmarker = await mp.PoseLandmarker.createFromOptions(fileset, {
+      baseOptions: { modelAssetPath: `${MODELS}/pose_landmarker_${$("model").value}/float16/latest/pose_landmarker_${$("model").value}.task`, delegate: $("delegate").value },
+      runningMode: "VIDEO",
+      numPoses: 1,
+      minPoseDetectionConfidence: MIN_CONFIDENCE,
+      minPosePresenceConfidence: MIN_CONFIDENCE,
+      minTrackingConfidence: MIN_CONFIDENCE,
+    });
+    drawer = new mp.DrawingUtils(ctx);
+    say(`Ready (model load ${Math.round(performance.now() - t0)} ms, camera ${video.videoWidth}x${video.videoHeight}).`);
+    try { wakeLock = await navigator.wakeLock?.request("screen"); } catch { /* optional */ }
+    running = true; recent = []; lastVideoTime = -1;
+    $("measure").disabled = false; $("stop").disabled = false;
+    for (const id of ["model", "delegate", "facing", "size"]) $(id).disabled = true;
+    schedule();
+  } catch (err) {
+    say(`Failed: ${err.message || err}`);
+    stop();
+  }
+}
+
+function schedule() {
+  if (!running) return;
+  if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(frame);
+  else requestAnimationFrame(frame);
+}
+
+function frame() {
+  if (!running) return;
+  if (video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    const now = performance.now();
+    let result;
+    try {
+      result = landmarker.detectForVideo(video, now);
+    } catch (err) {
+      say(`Inference failed: ${err.message || err}`);
+      stop();
+      return;
+    }
+    const inferMs = performance.now() - now;
+    const pose = result.landmarks && result.landmarks[0];
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (pose) {
+      drawer.drawConnectors(pose, mp.PoseLandmarker.POSE_CONNECTIONS, { color: "#3fb950", lineWidth: 3 });
+      drawer.drawLandmarks(pose, { color: "#ffffff", radius: 3 });
+    }
+    recent.push({ t: now, inferMs, pose: !!pose });
+    while (recent.length && now - recent[0].t > 2000) recent.shift();
+    if (recording) {
+      recording.frames.push({
+        t: Math.round(now - recording.startedAt),
+        infer_ms: Math.round(inferMs * 10) / 10,
+        landmarks: pose ? pose.map((p) => [r4(p.x), r4(p.y), r4(p.z), r4(p.visibility ?? 0)]) : null,
+        world: pose && result.worldLandmarks[0] ? result.worldLandmarks[0].map((p) => [r4(p.x), r4(p.y), r4(p.z)]) : null,
+      });
+      if (now - recording.startedAt >= MEASURE_SECONDS * 1000) finishMeasurement();
+    }
+    showLive(now);
+  }
+  schedule();
+}
+
+const r4 = (v) => Math.round(v * 10000) / 10000;
+
+function showLive(now) {
+  if (recent.length < 2) return;
+  const span = (recent[recent.length - 1].t - recent[0].t) / 1000;
+  const fps = (recent.length - 1) / span;
+  const infer = recent.reduce((s, f) => s + f.inferMs, 0) / recent.length;
+  const left = recording ? `   recording ${Math.max(0, MEASURE_SECONDS - (now - recording.startedAt) / 1000).toFixed(0)} s` : "";
+  $("live").textContent = `${fps.toFixed(1)} fps   inference ${infer.toFixed(1)} ms   pose ${recent[recent.length - 1].pose ? "yes" : "NO"}${left}`;
+}
+
+function startMeasurement() {
+  recording = { startedAt: performance.now(), frames: [] };
+  $("measure").disabled = true;
+  say("Measuring: stand so the whole body is visible and do a few slow squats.");
+}
+
+async function finishMeasurement() {
+  const frames = recording.frames;
+  recording = null;
+  $("measure").disabled = false;
+  const times = frames.map((f) => f.infer_ms).sort((a, b) => a - b);
+  const pick = (q) => times[Math.min(times.length - 1, Math.floor(q * times.length))];
+  const seconds = (frames[frames.length - 1].t - frames[0].t) / 1000;
+  const summary = {
+    model: $("model").value, delegate: $("delegate").value,
+    camera: `${video.videoWidth}x${video.videoHeight}`, facing: $("facing").value,
+    frames: frames.length,
+    fps: Math.round(((frames.length - 1) / seconds) * 10) / 10,
+    infer_ms_median: pick(0.5), infer_ms_p95: pick(0.95),
+    pose_share: Math.round((frames.filter((f) => f.landmarks).length / frames.length) * 1000) / 10,
+    user_agent: navigator.userAgent, library: VERSION, taken: new Date().toISOString(),
+  };
+  summaries.push(summary);
+  lastRun = { summary, frames };
+  $("copy").disabled = false; $("download").disabled = false;
+  const row = $("results").tBodies[0].insertRow();
+  for (const text of [`${summary.model} / ${summary.delegate} / ${summary.camera}`, summary.fps, summary.infer_ms_median, summary.infer_ms_p95, summary.pose_share]) {
+    row.insertCell().textContent = text;
+  }
+  say("Measurement done. Stop, change model or delegate, Start, measure again.");
+}
+
+function stop() {
+  running = false; recording = null;
+  if (stream) stream.getTracks().forEach((track) => track.stop());
+  stream = null;
+  if (landmarker) { try { landmarker.close(); } catch { /* already gone */ } }
+  landmarker = null;
+  if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  $("start").disabled = false; $("measure").disabled = true; $("stop").disabled = true;
+  for (const id of ["model", "delegate", "facing", "size"]) $(id).disabled = false;
+  $("live").textContent = "";
+}
+
+$("start").addEventListener("click", start);
+$("measure").addEventListener("click", startMeasurement);
+$("stop").addEventListener("click", () => { stop(); say(""); });
+$("copy").addEventListener("click", async () => {
+  const text = summaries.map((s) => JSON.stringify(s)).join("\n");
+  try { await navigator.clipboard.writeText(text); say("Results copied to the clipboard."); }
+  catch { prompt("Copy the results:", text); }
+});
+$("download").addEventListener("click", () => {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([JSON.stringify(lastRun)], { type: "application/json" }));
+  link.download = `pose-${lastRun.summary.model}-${lastRun.summary.delegate}.json`;
+  link.click();
+  URL.revokeObjectURL(link.href);
+});
+if (!navigator.mediaDevices?.getUserMedia) say("No camera access: the page must be opened over https.");
+</script>
+</body>
+</html>
