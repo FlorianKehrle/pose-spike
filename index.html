@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>STAR phone pose spike</title>
+<title>Pose landmarker browser benchmark</title>
 <style>
   body { font-family: system-ui, sans-serif; margin: 12px; background: #111; color: #eee; }
   h1 { font-size: 18px; margin: 0 0 8px; }
@@ -22,7 +22,7 @@
 </style>
 </head>
 <body>
-<h1>STAR phone pose spike</h1>
+<h1>Pose landmarker browser benchmark <small style="font-weight:normal;color:#888">build 3</small></h1>
 <div class="row">
   <select id="model"><option value="lite">lite</option><option value="full" selected>full</option><option value="heavy">heavy</option></select>
   <select id="delegate"><option>GPU</option><option>CPU</option></select>
@@ -38,18 +38,37 @@
 <div id="stage"><video id="video" playsinline muted></video><canvas id="overlay"></canvas></div>
 <div id="live"></div>
 <table id="results"><thead><tr>
-  <th>model / delegate / size</th><th>fps</th><th>infer ms (median)</th><th>p95</th><th>pose %</th><th>saved</th>
+  <th>model / delegate / size</th><th>fps</th><th>infer ms (median)</th><th>p95</th><th>pose %</th>
 </tr></thead><tbody></tbody></table>
+<div class="row" style="margin-top:8px">
+  <button id="copy" disabled>Copy results</button>
+  <button id="download" disabled>Download last run (with landmarks)</button>
+</div>
 
+<script>
+// Runs even when the module below does not: names the case where the page
+// script never starts (blocked CDN, old browser, strict page sandbox).
+window.addEventListener("error", function (e) {
+  document.getElementById("msg").textContent = "Script error: " + (e.message || "resource failed to load") + (e.filename ? " (" + e.filename.split("/").pop() + ":" + e.lineno + ")" : "");
+});
+window.addEventListener("unhandledrejection", function (e) {
+  document.getElementById("msg").textContent = "Error: " + ((e.reason && e.reason.message) || e.reason);
+});
+setTimeout(function () {
+  if (!window.pageScriptStarted) document.getElementById("msg").textContent = "The page script did not start (location: " + location.protocol + "//" + location.host + ").";
+}, 3000);
+</script>
 <script type="module">
+window.pageScriptStarted = true;
 // Measures how fast MediaPipe Pose Landmarker runs in THIS browser, with the
-// same .task models the Python analyzer uses (served from analyzer/models by
-// serve.py). "Measure 20 s" records per-frame timings plus the landmarks and
-// posts them to the laptop (tools/phone_spike/results/).
+// official .task models. "Measure 20 s" records per-frame timings; nothing
+// is uploaded, the results stay on this page (copy or download them).
 const VERSION = "1.4.0";
 const CDN = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VERSION}`;
+const MODELS = "https://storage.googleapis.com/mediapipe-models/pose_landmarker";
 const MEASURE_SECONDS = 20;
-// Same confidences as the analyzer defaults (STAR_MP_MIN_DETECTION / _TRACKING)
+const summaries = [];
+let lastRun = null;
 const MIN_CONFIDENCE = 0.35;
 
 const $ = (id) => document.getElementById(id);
@@ -74,11 +93,12 @@ async function start() {
     await video.play();
     canvas.width = video.videoWidth; canvas.height = video.videoHeight;
 
-    say(`Loading model ${$("model").value} (${$("delegate").value}) ...`);
     const t0 = performance.now();
+    const modelBytes = await loadModel($("model").value);
+    say(`Starting model ${$("model").value} (${$("delegate").value}) ...`);
     const fileset = await mp.FilesetResolver.forVisionTasks(`${CDN}/wasm`);
     landmarker = await mp.PoseLandmarker.createFromOptions(fileset, {
-      baseOptions: { modelAssetPath: `models/pose_landmarker_${$("model").value}.task`, delegate: $("delegate").value },
+      baseOptions: { modelAssetBuffer: modelBytes, delegate: $("delegate").value },
       runningMode: "VIDEO",
       numPoses: 1,
       minPoseDetectionConfidence: MIN_CONFIDENCE,
@@ -93,9 +113,37 @@ async function start() {
     for (const id of ["model", "delegate", "facing", "size"]) $(id).disabled = true;
     schedule();
   } catch (err) {
-    say(`Failed: ${err.message || err}`);
+    say(`Failed at "${$("msg").textContent}": ${err.message || err}`);
     stop();
   }
+}
+
+// Downloads the model itself (instead of leaving it to the library) so a
+// failure names its cause. A copy next to the page (models/) wins over
+// Google's storage, which some networks and content blockers stop.
+async function loadModel(name) {
+  const file = `pose_landmarker_${name}.task`;
+  const sources = [`${MODELS}/pose_landmarker_${name}/float16/latest/${file}`];
+  // A copy next to the page only exists for a page served over http(s); in an
+  // embedded preview (about:, blob:, data:) a relative address cannot resolve.
+  if (/^https?:$/.test(location.protocol)) sources.unshift(`models/${file}`);
+  const label = (url) => (url.startsWith("http") ? url.split("/")[2] : "page folder");
+  const problems = [];
+  for (const url of sources) {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        say(`Loading model ${name} from ${label(url)} ...`);
+        const response = await fetch(url);
+        if (!response.ok) { problems.push(`${label(url)}: HTTP ${response.status}`); break; }
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        if (bytes.length < 1000000) { problems.push(`${label(url)}: only ${bytes.length} bytes`); break; }
+        return bytes;
+      } catch (err) {
+        problems.push(`${label(url)}: ${err.message || err}`);
+      }
+    }
+  }
+  throw new Error(`model download failed (${problems.join("; ")})`);
 }
 
 function schedule() {
@@ -173,13 +221,11 @@ async function finishMeasurement() {
     pose_share: Math.round((frames.filter((f) => f.landmarks).length / frames.length) * 1000) / 10,
     user_agent: navigator.userAgent, library: VERSION, taken: new Date().toISOString(),
   };
-  let saved = "no";
-  try {
-    const response = await fetch("result", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ summary, frames }) });
-    if (response.ok) saved = (await response.json()).file;
-  } catch { /* page opened without serve.py: the table still shows the numbers */ }
+  summaries.push(summary);
+  lastRun = { summary, frames };
+  $("copy").disabled = false; $("download").disabled = false;
   const row = $("results").tBodies[0].insertRow();
-  for (const text of [`${summary.model} / ${summary.delegate} / ${summary.camera}`, summary.fps, summary.infer_ms_median, summary.infer_ms_p95, summary.pose_share, saved]) {
+  for (const text of [`${summary.model} / ${summary.delegate} / ${summary.camera}`, summary.fps, summary.infer_ms_median, summary.infer_ms_p95, summary.pose_share]) {
     row.insertCell().textContent = text;
   }
   say("Measurement done. Stop, change model or delegate, Start, measure again.");
@@ -201,7 +247,35 @@ function stop() {
 $("start").addEventListener("click", start);
 $("measure").addEventListener("click", startMeasurement);
 $("stop").addEventListener("click", () => { stop(); say(""); });
-if (!navigator.mediaDevices?.getUserMedia) say("No camera access: the page must be opened over https (see serve.py).");
+$("copy").addEventListener("click", async () => {
+  const text = summaries.map((s) => JSON.stringify(s)).join("\n");
+  try { await navigator.clipboard.writeText(text); say("Results copied to the clipboard."); }
+  catch { prompt("Copy the results:", text); }
+});
+$("download").addEventListener("click", async () => {
+  const stamp = lastRun.summary.taken.replace(/[-:]/g, "").slice(0, 15);
+  const name = `pose-${lastRun.summary.model}-${lastRun.summary.delegate}-${stamp}.json`;
+  const text = JSON.stringify(lastRun);
+  // iOS Safari does not start downloads of generated files reliably: offer
+  // the share sheet there ("Save to Files", AirDrop, mail) and fall back to
+  // a normal download everywhere else.
+  try {
+    const file = new File([text], name, { type: "application/json" });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      await navigator.share({ files: [file], title: name });
+      return;
+    }
+  } catch (err) {
+    if (err && err.name === "AbortError") return; // share sheet closed
+  }
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+  link.download = name;
+  document.body.appendChild(link);
+  link.click();
+  setTimeout(() => { URL.revokeObjectURL(link.href); link.remove(); }, 60000);
+});
+if (!navigator.mediaDevices?.getUserMedia) say("No camera access: the page must be opened over https.");
 </script>
 </body>
 </html>
